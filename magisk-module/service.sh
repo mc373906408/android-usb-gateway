@@ -18,6 +18,8 @@ XRAYBIN=/data/local/tmp/s8-xray
 XRAYCFG="$MODDIR/s8-xray.json"
 EXEMPT_FILE="$MODDIR/exempt-packages.txt"
 
+export ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true
+
 # Gateway network settings
 RNDIS_GW_IP="192.168.42.129"
 RNDIS_CIDR="192.168.42.0/24"
