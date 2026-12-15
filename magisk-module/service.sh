@@ -2,6 +2,11 @@
 MODDIR=${0%/*}
 LOG=/data/local/tmp/s8-gateway-service.log
 WLOG=/data/local/tmp/s8-watchdog.log
+LOGCFG="$MODDIR/s8-debug.conf"
+# The two optional core writers share the 5 GiB total budget.
+DEBUG_LOG_MAX_BYTES=2684354560
+LOG_TOTAL_MAX_BYTES=5368709120
+LOG_DAYFILE=/data/local/tmp/s8-log-day
 PIDFILE=/data/local/tmp/s8-gateway.pid
 PANELPID=/data/local/tmp/s8-panel.pid
 XRAYPID=/data/local/tmp/s8-xray.pid
@@ -79,6 +84,80 @@ killall dnsmasq 2>/dev/null || true
 
 run_svc() {
   ASH_STANDALONE= /system/bin/sh /system/bin/svc "$@"
+}
+
+load_log_settings() {
+  DEBUG_LOG_ENABLED=0
+  if [ -f "$LOGCFG" ]; then
+    while IFS='=' read -r k v; do
+      k=$(echo "$k" | tr -d '\r ')
+      v=$(echo "$v" | tr -d '\r ')
+      [ "$k" = "ENABLED" ] && [ "$v" = "1" ] && DEBUG_LOG_ENABLED=1
+    done < "$LOGCFG"
+  fi
+}
+
+start_core_with_log() {
+  bin="$1"
+  cfg="$2"
+  outfile="$3"
+  pidfile="$4"
+  load_log_settings
+  if [ "$DEBUG_LOG_ENABLED" = "1" ]; then
+    pipe="${outfile}.$$.$RANDOM.pipe"
+    rm -f "$pipe"
+    if mkfifo "$pipe" 2>/dev/null; then
+      (
+        /system/bin/head -c "$DEBUG_LOG_MAX_BYTES" "$pipe" > "$outfile"
+        /system/bin/cat "$pipe" >/dev/null
+        rm -f "$pipe"
+      ) &
+      "$bin" run -c "$cfg" >"$pipe" 2>&1 &
+    else
+      "$bin" run -c "$cfg" >/dev/null 2>&1 &
+    fi
+  else
+    "$bin" run -c "$cfg" >/dev/null 2>&1 &
+  fi
+  echo $! > "$pidfile"
+}
+
+cleanup_logs() {
+  today=$(date +%Y%m%d)
+  previous=$(cat "$LOG_DAYFILE" 2>/dev/null)
+  if [ -z "$previous" ]; then
+    echo "$today" > "$LOG_DAYFILE"
+  elif [ "$previous" != "$today" ]; then
+    # Close writers before moving active files, so no old inode keeps receiving data.
+    killall s8-sing-box s8-xray s8-panel 2>/dev/null || true
+    sleep 1
+    for f in /data/local/tmp/s8-gateway.log /data/local/tmp/s8-xray.log /data/local/tmp/s8-panel.log /data/local/tmp/s8-watchdog.log; do
+      if [ -f "$f" ] && [ -s "$f" ]; then
+        mv "$f" "$f.$previous" 2>/dev/null || : > "$f"
+      fi
+    done
+    [ -f /data/local/tmp/s8-gateway-service.log ] && : > /data/local/tmp/s8-gateway-service.log
+    echo "$today" > "$LOG_DAYFILE"
+  fi
+
+  # Rotated files older than three days are removed regardless of the debug switch.
+  find /data/local/tmp -type f -name 's8-*.log.*' -mtime +3 -delete 2>/dev/null || true
+
+  total=0
+  for f in /data/local/tmp/s8-*.log /data/local/tmp/s8-*.log.*; do
+    if [ -f "$f" ]; then
+      size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+      case "$size" in ''|*[!0-9]*) size=0 ;; esac
+      total=$((total + size))
+    fi
+  done
+  if [ "$total" -gt "$LOG_TOTAL_MAX_BYTES" ]; then
+    # The Go panel writer normally enforces this budget before every write.
+    # This fallback also covers logs produced while the service is starting.
+    for f in /data/local/tmp/s8-*.log /data/local/tmp/s8-*.log.*; do
+      [ -f "$f" ] && : > "$f"
+    done
+  fi
 }
 
 # Wait up to 2s on xtables lock to avoid contention with netd on Android 10-15
@@ -553,17 +632,15 @@ ensure_services() {
   if [ -f "$XRAYCFG" ] && [ -x "$XRAYBIN" ] && ! pidof s8-xray >/dev/null 2>&1; then
     sleep 1
     if ! pidof s8-xray >/dev/null 2>&1; then
-      "$XRAYBIN" run -c "$XRAYCFG" > /data/local/tmp/s8-xray.log 2>&1 &
-      echo $! > "$XRAYPID"
-      echo "[watchdog] $(date) xray pid $! started" >>"$WLOG"
+      start_core_with_log "$XRAYBIN" "$XRAYCFG" /data/local/tmp/s8-xray.log "$XRAYPID"
+      echo "[watchdog] $(date) xray pid $(cat "$XRAYPID" 2>/dev/null) started" >>"$WLOG"
     fi
   fi
   if [ -x "$BIN" ] && [ -f "$MODDIR/s8-gateway.json" ] && ! pidof s8-sing-box >/dev/null 2>&1; then
     sleep 2
     if ! pidof s8-sing-box >/dev/null 2>&1; then
-      "$BIN" run -c "$MODDIR/s8-gateway.json" > /data/local/tmp/s8-gateway.log 2>&1 &
-      echo $! > "$PIDFILE"
-      echo "[watchdog] $(date) sing-box pid $! started" >>"$WLOG"
+      start_core_with_log "$BIN" "$MODDIR/s8-gateway.json" /data/local/tmp/s8-gateway.log "$PIDFILE"
+      echo "[watchdog] $(date) sing-box pid $(cat "$PIDFILE" 2>/dev/null) started" >>"$WLOG"
     fi
   fi
   if [ -x "$PANELBIN" ] && ! pidof s8-panel >/dev/null 2>&1; then
@@ -586,6 +663,7 @@ ensure_battery() {
 
 : > "$WLOG"
 rm -f "$CELLSYSFLAG" 2>/dev/null || true
+cleanup_logs
 ensure_rules
 ensure_rndis || true
 ensure_services
@@ -600,8 +678,14 @@ if [ -f "$WATCHPID" ]; then
 fi
 
 (
+  cleanup_counter=0
   while true; do
     sleep 5
+    cleanup_counter=$((cleanup_counter + 1))
+    if [ "$cleanup_counter" -ge 60 ]; then
+      cleanup_counter=0
+      cleanup_logs
+    fi
     ensure_rndis || true
     ensure_rules
     ensure_services

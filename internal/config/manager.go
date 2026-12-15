@@ -28,6 +28,7 @@ type Manager struct {
 	SingBoxBin     string
 	PIDFile        string
 	LogPath        string
+	LogControlPath string
 	MetaPath       string
 	XrayBin        string
 	XrayConfigPath string
@@ -35,6 +36,296 @@ type Manager struct {
 	XrayLogPath    string
 	OnChange       func(reason string)
 	suppressNotify bool
+}
+
+const (
+	DefaultLogMaxBytes  int64 = 5 * 1024 * 1024 * 1024
+	DefaultLogRetention       = 72 * time.Hour
+)
+
+type LogSettings struct {
+	Enabled  bool  `json:"enabled"`
+	MaxBytes int64 `json:"max_bytes"`
+	Bytes    int64 `json:"bytes"`
+}
+
+func (m *Manager) logControlPath() string {
+	if m.LogControlPath != "" {
+		return m.LogControlPath
+	}
+	return "/data/adb/modules/s8_gateway/s8-debug.conf"
+}
+
+func (m *Manager) loadLogSettingsUnlocked() (bool, int64) {
+	enabled := false
+	maxBytes := DefaultLogMaxBytes
+	raw, err := os.ReadFile(m.logControlPath())
+	if err != nil {
+		return enabled, maxBytes
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		parts := strings.SplitN(strings.TrimSpace(line), "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		switch strings.TrimSpace(parts[0]) {
+		case "ENABLED":
+			enabled = strings.TrimSpace(parts[1]) == "1" || strings.EqualFold(strings.TrimSpace(parts[1]), "true")
+		case "MAX_BYTES":
+			// Kept in the control file for readability; the total budget is fixed.
+		}
+	}
+	return enabled, maxBytes
+}
+
+func (m *Manager) GetLogSettings() LogSettings {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	enabled, maxBytes := m.loadLogSettingsUnlocked()
+	logPath := m.LogPath
+	if logPath == "" {
+		logPath = "/data/local/tmp/s8-gateway.log"
+	}
+	bytes := cleanupLogDirectory(filepath.Dir(logPath))
+	return LogSettings{Enabled: enabled, MaxBytes: maxBytes, Bytes: bytes}
+}
+
+func (m *Manager) CleanupLogs() {
+	logPath := m.LogPath
+	if logPath == "" {
+		logPath = "/data/local/tmp/s8-gateway.log"
+	}
+	_ = cleanupLogDirectory(filepath.Dir(logPath))
+}
+
+func (m *Manager) SetLogEnabled(enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	path := m.logControlPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	value := "0"
+	if enabled {
+		value = "1"
+	}
+	if err := os.WriteFile(tmp, []byte("ENABLED="+value+"\nMAX_BYTES="+strconv.FormatInt(DefaultLogMaxBytes, 10)+"\n"), 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	logPath := m.LogPath
+	if logPath == "" {
+		logPath = "/data/local/tmp/s8-gateway.log"
+	}
+	_ = cleanupLogDirectory(filepath.Dir(logPath))
+	if m.XrayBin != "" && m.XrayConfigPath != "" {
+		if _, err := os.Stat(m.XrayConfigPath); err == nil {
+			if err := m.reloadXrayUnlocked(true); err != nil {
+				return err
+			}
+		}
+	}
+	return m.reloadSingBoxUnlocked()
+}
+
+type logBudgetState struct {
+	bytes       int64
+	initialized bool
+}
+
+var logBudgets = struct {
+	sync.Mutex
+	states map[string]*logBudgetState
+}{states: map[string]*logBudgetState{}}
+
+func managedLogFile(name string) bool {
+	base := filepath.Base(name)
+	return strings.HasPrefix(base, "s8-") && strings.Contains(base, ".log")
+}
+
+func collectManagedLogFiles(dir string) []os.FileInfo {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	files := make([]os.FileInfo, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !managedLogFile(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() {
+			files = append(files, info)
+		}
+	}
+	return files
+}
+
+func prepareLogBudgetLocked(dir string) int64 {
+	cutoff := time.Now().Add(-DefaultLogRetention)
+	files := collectManagedLogFiles(dir)
+	total := int64(0)
+	for _, info := range files {
+		path := filepath.Join(dir, info.Name())
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(path)
+			continue
+		}
+		total += info.Size()
+	}
+	if total > DefaultLogMaxBytes {
+		files = collectManagedLogFiles(dir)
+		sort.Slice(files, func(i, j int) bool { return files[i].ModTime().Before(files[j].ModTime()) })
+		for _, info := range files {
+			if total <= DefaultLogMaxBytes {
+				break
+			}
+			path := filepath.Join(dir, info.Name())
+			if strings.Contains(info.Name(), ".log.") {
+				_ = os.Remove(path)
+			} else if file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0644); err == nil {
+				_ = file.Close()
+			}
+			total -= info.Size()
+		}
+	}
+	return total
+}
+
+func cleanupLogDirectory(dir string) int64 {
+	logBudgets.Lock()
+	defer logBudgets.Unlock()
+	state := logBudgets.states[dir]
+	if state == nil {
+		state = &logBudgetState{}
+		logBudgets.states[dir] = state
+	}
+	state.bytes = prepareLogBudgetLocked(dir)
+	state.initialized = true
+	return state.bytes
+}
+
+func reserveLogBytes(dir string, requested int64) int64 {
+	logBudgets.Lock()
+	defer logBudgets.Unlock()
+	state := logBudgets.states[dir]
+	if state == nil {
+		state = &logBudgetState{}
+		logBudgets.states[dir] = state
+	}
+	if !state.initialized {
+		state.bytes = prepareLogBudgetLocked(dir)
+		state.initialized = true
+	}
+	available := DefaultLogMaxBytes - state.bytes
+	if available <= 0 {
+		return 0
+	}
+	if requested > available {
+		requested = available
+	}
+	state.bytes += requested
+	return requested
+}
+
+func releaseLogBytes(dir string, released int64) {
+	if released <= 0 {
+		return
+	}
+	logBudgets.Lock()
+	defer logBudgets.Unlock()
+	if state := logBudgets.states[dir]; state != nil {
+		state.bytes -= released
+		if state.bytes < 0 {
+			state.bytes = 0
+		}
+	}
+}
+
+func rotateLogFile(path string, file **os.File, day *string) error {
+	today := time.Now().Format("20060102")
+	if *day == "" {
+		*day = today
+		return nil
+	}
+	if *day == today {
+		return nil
+	}
+	if err := (*file).Close(); err != nil {
+		return err
+	}
+	rotated := path + "." + *day
+	_ = os.Remove(rotated)
+	if err := os.Rename(path, rotated); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	next, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	*file = next
+	*day = today
+	return nil
+}
+
+type boundedLogWriter struct {
+	mu   sync.Mutex
+	file *os.File
+	path string
+	dir  string
+	day  string
+}
+
+func (w *boundedLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(p) == 0 {
+		return 0, nil
+	}
+	oldDay := w.day
+	if err := rotateLogFile(w.path, &w.file, &w.day); err != nil {
+		return 0, err
+	}
+	if oldDay != w.day {
+		cleanupLogDirectory(w.dir)
+	}
+	allowed := reserveLogBytes(w.dir, int64(len(p)))
+	if allowed <= 0 {
+		return len(p), nil
+	}
+	written, err := w.file.Write(p[:int(allowed)])
+	if written < int(allowed) {
+		releaseLogBytes(w.dir, allowed-int64(written))
+	}
+	if err != nil {
+		return written, err
+	}
+	return len(p), nil
+}
+
+func (w *boundedLogWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.file.Close()
+}
+
+func (m *Manager) openProcessLogWriter(path string) (io.Writer, func() error, error) {
+	enabled, _ := m.loadLogSettingsUnlocked()
+	if !enabled {
+		return io.Discard, func() error { return nil }, nil
+	}
+	dir := filepath.Dir(path)
+	cleanupLogDirectory(dir)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, nil, err
+	}
+	writer := &boundedLogWriter{file: file, path: path, dir: dir, day: time.Now().Format("20060102")}
+	return writer, writer.Close, nil
 }
 
 func (m *Manager) notifyChange(reason string) {
@@ -2613,19 +2904,19 @@ func (m *Manager) reloadXrayUnlocked(start bool) error {
 	if logPath == "" {
 		logPath = "/data/local/tmp/s8-xray.log"
 	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	logWriter, closeLog, err := m.openProcessLogWriter(logPath)
 	if err != nil {
 		return fmt.Errorf("无法打开 xray 日志文件: %w", err)
 	}
-	defer logFile.Close()
+	defer closeLog()
 	devNull, _ := os.Open(os.DevNull)
 	if devNull != nil {
 		defer devNull.Close()
 	}
 	cmd := exec.Command(m.XrayBin, "run", "-c", m.XrayConfigPath)
 	cmd.Stdin = devNull
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
+	cmd.Stdout = logWriter
+	cmd.Stderr = logWriter
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动 xray 失败: %w", err)
 	}
@@ -3085,11 +3376,11 @@ func (m *Manager) reloadSingBoxUnlocked() error {
 	if logPath == "" {
 		logPath = "/data/local/tmp/s8-gateway.log"
 	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	logWriter, closeLog, err := m.openProcessLogWriter(logPath)
 	if err != nil {
 		return fmt.Errorf("无法打开 sing-box 日志文件: %w", err)
 	}
-	defer logFile.Close()
+	defer closeLog()
 
 	devNull, _ := os.Open(os.DevNull)
 	if devNull != nil {
@@ -3098,8 +3389,8 @@ func (m *Manager) reloadSingBoxUnlocked() error {
 
 	cmd := exec.Command(m.SingBoxBin, "run", "-c", m.ConfigPath)
 	cmd.Stdin = devNull
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
+	cmd.Stdout = logWriter
+	cmd.Stderr = logWriter
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("重启 sing-box 失败: %w", err)
 	}
@@ -3113,10 +3404,10 @@ func (m *Manager) reloadSingBoxUnlocked() error {
 }
 
 type TestResult struct {
-	Tag         string `json:"tag"`
-	OK          bool   `json:"ok"`
-	LatencyMs   int64  `json:"latency_ms"`
-	ExitIP      string `json:"exit_ip,omitempty"`
+	Tag            string   `json:"tag"`
+	OK             bool     `json:"ok"`
+	LatencyMs      int64    `json:"latency_ms"`
+	ExitIP         string   `json:"exit_ip,omitempty"`
 	CountryCode    string   `json:"country_code,omitempty"`
 	Country        string   `json:"country,omitempty"`
 	City           string   `json:"city,omitempty"`
