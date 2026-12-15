@@ -56,7 +56,7 @@ func main() {
 	if changed, err := mgr.NormalizeStoredConfig(); err != nil {
 		log.Printf("[s8-panel] normalize config warning: %v", err)
 	} else if changed {
-		log.Printf("[s8-panel] normalized legacy VMess auto security to aes-128-gcm")
+		log.Printf("[s8-panel] normalized stored gateway configuration")
 	}
 	bal := balancer.NewEngine(mgr, *clashAddr)
 	syncEng := syncer.NewEngine(mgr, *syncPath)

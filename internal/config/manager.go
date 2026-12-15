@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1416,6 +1417,17 @@ func (m *Manager) AutoAssignPorts(basePort int, reassignAll bool) error {
 	return m.applyConfigWithSyncUnlocked(cfg, ms)
 }
 
+func retainedRouteRules(route map[string]any) []map[string]any {
+	var retained []map[string]any
+	for _, rule := range extractMapSlice(route["rules"]) {
+		outbound, _ := rule["outbound"].(string)
+		if outbound == "" || (rule["source_ip_cidr"] == nil && rule["ip_cidr"] == nil && rule["domain_suffix"] == nil && rule["rule_set"] == nil) {
+			retained = append(retained, rule)
+		}
+	}
+	return retained
+}
+
 func (m *Manager) SaveRules(rules []RuleSpec, finalOutbound string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1438,16 +1450,7 @@ func (m *Manager) SaveRules(rules []RuleSpec, finalOutbound string) error {
 		routeMap = map[string]any{"auto_detect_interface": true}
 	}
 	// Preserve system rules (e.g. hijack-dns, sniff, mixed-*, s8-local-tproxy) that are not user IP/domain rules.
-	var built []map[string]any
-	for _, rm := range extractMapSlice(routeMap["rules"]) {
-		_, hasSrc := rm["source_ip_cidr"]
-		_, hasDst := rm["ip_cidr"]
-		_, hasDom := rm["domain_suffix"]
-		_, hasRS := rm["rule_set"]
-		if !hasSrc && !hasDst && !hasDom && !hasRS {
-			built = append(built, rm)
-		}
-	}
+	built := retainedRouteRules(routeMap)
 	var savedMetaRules []RuleSpec
 	for _, r := range rules {
 		if !validTags[r.Outbound] {
@@ -1691,16 +1694,7 @@ func (m *Manager) RemoveDevice(ipStr string) error {
 		if !ok {
 			routeMap = map[string]any{"auto_detect_interface": true}
 		}
-		var built []map[string]any
-		for _, rm := range extractMapSlice(routeMap["rules"]) {
-			_, hasSrc := rm["source_ip_cidr"]
-			_, hasDst := rm["ip_cidr"]
-			_, hasDom := rm["domain_suffix"]
-			_, hasRS := rm["rule_set"]
-			if !hasSrc && !hasDst && !hasDom && !hasRS {
-				built = append(built, rm)
-			}
-		}
+		built := retainedRouteRules(routeMap)
 		var savedMetaRules []RuleSpec
 		for _, r := range kept {
 			enabled := r.IsEnabled()
@@ -2036,16 +2030,7 @@ func (m *Manager) SyncObservedDevices(observed []ObservedDevice) ([]string, erro
 		if !ok {
 			routeMap = map[string]any{"auto_detect_interface": true}
 		}
-		var built []map[string]any
-		for _, rm := range extractMapSlice(routeMap["rules"]) {
-			_, hasSrc := rm["source_ip_cidr"]
-			_, hasDst := rm["ip_cidr"]
-			_, hasDom := rm["domain_suffix"]
-			_, hasRS := rm["rule_set"]
-			if !hasSrc && !hasDst && !hasDom && !hasRS {
-				built = append(built, rm)
-			}
-		}
+		built := retainedRouteRules(routeMap)
 		var savedMetaRules []RuleSpec
 		for _, r := range rules {
 			enabled := r.IsEnabled()
@@ -2483,7 +2468,86 @@ func ensureHotspotInbounds(cfg map[string]any) bool {
 	return changed
 }
 
-// applyConfigWithSyncUnlocked reconciles xray xhttp bridges, sing-box mixed inbounds, route rule ordering,
+func isDedicatedDNSRule(rule map[string]any, dnsTags []string) bool {
+	if rule["action"] != "hijack-dns" || len(rule) != 2 {
+		return false
+	}
+	if tag, ok := rule["inbound"].(string); ok {
+		return slices.Contains(dnsTags, tag)
+	}
+	tags := extractStringSlice(rule["inbound"])
+	for _, tag := range tags {
+		if !slices.Contains(dnsTags, tag) {
+			return false
+		}
+	}
+	return len(tags) > 0
+}
+
+func ensureGatewayListenerRules(cfg map[string]any) bool {
+	var dnsTags []string
+	var proxyPorts []int
+	for _, inbound := range extractMapSlice(cfg["inbounds"]) {
+		tag, _ := inbound["tag"].(string)
+		switch tag {
+		case "dns-in", "dns-hotspot":
+			if inbound["type"] == "direct" {
+				dnsTags = append(dnsTags, tag)
+			}
+		case "s8-tproxy", "s8-local-tproxy", "s8-hotspot-tproxy":
+			if inbound["type"] == "tproxy" {
+				port, err := strconv.Atoi(fmt.Sprint(inbound["listen_port"]))
+				if err == nil && port > 0 && port <= 65535 {
+					proxyPorts = append(proxyPorts, port)
+				}
+			}
+		}
+	}
+	if len(dnsTags) == 0 && len(proxyPorts) == 0 {
+		return false
+	}
+	route, ok := cfg["route"].(map[string]any)
+	if !ok {
+		route = map[string]any{"auto_detect_interface": true}
+		cfg["route"] = route
+	}
+	changed := false
+	if _, exists := route["default_mark"]; !exists {
+		route["default_mark"] = 255
+		changed = true
+	}
+	var ordered []any
+	if len(dnsTags) != 0 {
+		ordered = append(ordered, map[string]any{"inbound": dnsTags, "action": "hijack-dns"})
+	}
+	var rejectJSON []byte
+	if len(proxyPorts) != 0 {
+		sort.Ints(proxyPorts)
+		reject := map[string]any{
+			"ip_cidr": []string{"127.0.0.0/8", "0.0.0.0/32", "::1/128", "::/128"},
+			"port":    proxyPorts,
+			"action":  "reject",
+		}
+		rejectJSON, _ = json.Marshal(reject)
+		ordered = append(ordered, reject)
+	}
+	for _, rule := range extractMapSlice(route["rules"]) {
+		if isDedicatedDNSRule(rule, dnsTags) {
+			continue
+		}
+		if rejectJSON != nil && rule["action"] == "reject" {
+			if encoded, err := json.Marshal(rule); err == nil && string(encoded) == string(rejectJSON) {
+				continue
+			}
+		}
+		ordered = append(ordered, rule)
+	}
+	before, _ := json.Marshal(route["rules"])
+	after, _ := json.Marshal(ordered)
+	route["rules"] = ordered
+	return changed || string(before) != string(after)
+}
+
 // NormalizeStoredConfig upgrades stored VMess outbounds using "auto"/empty security to "aes-128-gcm",
 // ensures per-source DNS servers/rules match route rules, and syncs sing-box only when changes are detected.
 func (m *Manager) NormalizeStoredConfig() (bool, error) {
@@ -2499,6 +2563,9 @@ func (m *Manager) NormalizeStoredConfig() (bool, error) {
 		cfg["outbounds"] = obs
 	}
 	if ensureHotspotInbounds(cfg) {
+		changed = true
+	}
+	if ensureGatewayListenerRules(cfg) {
 		changed = true
 	}
 	beforeDNS, _ := json.Marshal(cfg["dns"])
@@ -2694,6 +2761,7 @@ func (m *Manager) applyConfigWithSyncUnlocked(cfg map[string]any, ms MetaStore) 
 	}
 	routeMap["rules"] = orderedRules
 	cfg["route"] = routeMap
+	ensureGatewayListenerRules(cfg)
 
 	syncSelectorGroup(cfg, obs, ms.Groups)
 	syncDNSDetour(cfg, obs, ms.Cellular, ms.Ports)

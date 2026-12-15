@@ -57,6 +57,11 @@ try {
   if (Test-Path $svcPath) {
     adb -s $Serial push $svcPath /data/local/tmp/service.sh.new
   }
+  $uninstallPath = Join-Path $ModuleDir "uninstall.sh"
+  if (Test-Path $uninstallPath) {
+    adb -s $Serial push $uninstallPath /data/local/tmp/s8-uninstall.sh.new
+    if ($LASTEXITCODE -ne 0) { throw "Failed to stage uninstall.sh" }
+  }
   $logControlPath = Join-Path $ModuleDir "s8-debug.conf"
   if (Test-Path $logControlPath) {
     adb -s $Serial push $logControlPath /data/local/tmp/s8-debug.conf.new
@@ -92,6 +97,11 @@ chmod 755 /data/adb/modules/s8_gateway/s8-panel
 if [ -f /data/local/tmp/service.sh.new ]; then
   cp /data/local/tmp/service.sh.new /data/adb/modules/s8_gateway/service.sh
   chmod 755 /data/adb/modules/s8_gateway/service.sh
+fi
+if [ -f /data/local/tmp/s8-uninstall.sh.new ]; then
+  cp /data/local/tmp/s8-uninstall.sh.new /data/adb/modules/s8_gateway/uninstall.sh
+  chmod 755 /data/adb/modules/s8_gateway/uninstall.sh
+  rm -f /data/local/tmp/s8-uninstall.sh.new
 fi
 if [ -f /data/local/tmp/s8-debug.conf.new ] && [ ! -f /data/adb/modules/s8_gateway/s8-debug.conf ]; then
   cp /data/local/tmp/s8-debug.conf.new /data/adb/modules/s8_gateway/s8-debug.conf

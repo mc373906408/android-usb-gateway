@@ -4,7 +4,7 @@ Status: implemented
 
 ## Problem
 
-sing-box stdout and stderr were always redirected to `/data/local/tmp/s8-gateway.log` at `info` level. A phone test grew that file to roughly 88 GiB, filled storage, and caused sustained heat and battery drain. Truncating the file alone was not sufficient because the running core kept its old file descriptor open.
+sing-box 在 `info` 级别持续写入 `/data/local/tmp/s8-gateway.log` 时，实机日志曾增长到约 88 GiB，用尽存储。只截断文件无法让运行中的核心停止写入。关闭日志后若 CPU 仍居高不下，应独立检查[网关监听端口回连](2026-12-14-gateway-listener-loops.md)。
 
 ## Decision
 

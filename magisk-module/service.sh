@@ -310,7 +310,14 @@ resolve_exempt_uids() {
   done < "$EXEMPT_FILE"
 }
 
+ensure_listener_guard() {
+  set -- -o lo -m mark --mark 0xff/0xffff "$@"
+  ipt -C OUTPUT "$@" 2>/dev/null || ipt -I OUTPUT 1 "$@"
+}
+
 ensure_rules() {
+  ensure_listener_guard -p tcp --syn -m multiport --dports 12345:12347,15353:15354 -j REJECT --reject-with tcp-reset
+  ensure_listener_guard -p udp -m multiport --dports 12345:12347,15353:15354 -j DROP
   detect_usb_if || true
   sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
   sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
