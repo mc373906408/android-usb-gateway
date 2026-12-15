@@ -2908,7 +2908,6 @@ func (m *Manager) reloadXrayUnlocked(start bool) error {
 	if err != nil {
 		return fmt.Errorf("无法打开 xray 日志文件: %w", err)
 	}
-	defer closeLog()
 	devNull, _ := os.Open(os.DevNull)
 	if devNull != nil {
 		defer devNull.Close()
@@ -2918,10 +2917,14 @@ func (m *Manager) reloadXrayUnlocked(start bool) error {
 	cmd.Stdout = logWriter
 	cmd.Stderr = logWriter
 	if err := cmd.Start(); err != nil {
+		_ = closeLog()
 		return fmt.Errorf("启动 xray 失败: %w", err)
 	}
 	pid := cmd.Process.Pid
-	go func() { _ = cmd.Wait() }()
+	go func() {
+		_ = cmd.Wait()
+		_ = closeLog()
+	}()
 	if m.XrayPIDFile != "" {
 		_ = os.WriteFile(m.XrayPIDFile, []byte(strconv.Itoa(pid)+"\n"), 0644)
 	}
@@ -3380,7 +3383,6 @@ func (m *Manager) reloadSingBoxUnlocked() error {
 	if err != nil {
 		return fmt.Errorf("无法打开 sing-box 日志文件: %w", err)
 	}
-	defer closeLog()
 
 	devNull, _ := os.Open(os.DevNull)
 	if devNull != nil {
@@ -3392,10 +3394,14 @@ func (m *Manager) reloadSingBoxUnlocked() error {
 	cmd.Stdout = logWriter
 	cmd.Stderr = logWriter
 	if err := cmd.Start(); err != nil {
+		_ = closeLog()
 		return fmt.Errorf("重启 sing-box 失败: %w", err)
 	}
 	pid := cmd.Process.Pid
-	go func() { _ = cmd.Wait() }()
+	go func() {
+		_ = cmd.Wait()
+		_ = closeLog()
+	}()
 	if m.PIDFile != "" {
 		_ = os.WriteFile(m.PIDFile, []byte(strconv.Itoa(pid)+"\n"), 0644)
 	}
