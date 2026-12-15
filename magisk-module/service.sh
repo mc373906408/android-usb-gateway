@@ -4,7 +4,8 @@ LOG=/data/local/tmp/s8-gateway-service.log
 WLOG=/data/local/tmp/s8-watchdog.log
 LOGCFG="$MODDIR/s8-debug.conf"
 # The two optional core writers share the 5 GiB total budget.
-DEBUG_LOG_MAX_BYTES=2684354560
+# Leave headroom for panel/service logs under the aggregate 5 GiB budget.
+DEBUG_LOG_MAX_BYTES=2147483648
 LOG_TOTAL_MAX_BYTES=5368709120
 LOG_DAYFILE=/data/local/tmp/s8-log-day
 PIDFILE=/data/local/tmp/s8-gateway.pid

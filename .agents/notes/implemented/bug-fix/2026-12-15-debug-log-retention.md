@@ -19,7 +19,7 @@ Add a persistent `s8-debug.conf` switch with `ENABLED=0` by default. The Web pan
 ## Consequences
 
 - **Benefits**: normal operation performs no core log writes; debugging is explicit; all managed logs share a hard 5 GiB process budget and three-day retention; the panel reports the aggregate current size.
-- **Costs and limits**: enabling logging restarts sing-box/Xray; output after the shared cap is intentionally discarded; the watchdog fallback uses a conservative 2.5 GiB stream cap per optional core while the Go panel writer enforces the aggregate budget precisely.
+- **Costs and limits**: enabling logging restarts sing-box/Xray; output after the shared cap is intentionally discarded; the watchdog fallback uses a conservative 2 GiB stream cap per optional core while the Go panel writer enforces the aggregate budget precisely.
 
 ## Verification
 
